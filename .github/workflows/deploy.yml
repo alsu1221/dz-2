@@ -1,0 +1,91 @@
+name: CI/CD Pipeline - Build and Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      APP_IMAGE: dz-2:${{ github.sha }}
+      APP_ENV: production
+      HOST_PORT: 8000
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create temporary CI secret
+        run: |
+          secret="$(openssl rand -hex 32)"
+          echo "::add-mask::$secret"
+          echo "SECRET_KEY=$secret" >> "$GITHUB_ENV"
+
+      - name: Validate Compose and build image
+        run: |
+          docker compose -p dz-2-ci config --quiet
+          docker compose -p dz-2-ci build
+
+      - name: Run integration tests and check non-root user (UID 10001)
+        run: |
+          docker compose -p dz-2-ci up -d --no-build --wait --wait-timeout 90
+          python3 tests/smoke_test.py
+          uid="$(docker compose -p dz-2-ci exec -T app id -u)"
+          test "$uid" = "10001"
+          echo "PASS non-root user: UID $uid"
+          docker compose -p dz-2-ci exec -T app python -c "import sqlite3; db=sqlite3.connect('/app/data/app.db'); db.execute('CREATE TABLE ci_persistence (value TEXT)'); db.execute('INSERT INTO ci_persistence VALUES (?)', ('saved',)); db.commit(); db.close()"
+          docker compose -p dz-2-ci up -d --no-build --force-recreate --wait --wait-timeout 90
+          python3 tests/smoke_test.py
+          docker compose -p dz-2-ci exec -T app python -c "import sqlite3; db=sqlite3.connect('/app/data/app.db'); assert db.execute('SELECT value FROM ci_persistence').fetchone() == ('saved',); db.close()"
+          echo "PASS SQLite volume persistence"
+          docker compose -p dz-2-ci ps
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose -p dz-2-ci logs --tail=100
+
+      - name: Clean CI containers and temporary volume
+        if: always()
+        run: docker compose -p dz-2-ci down -v
+
+      - name: Save tested image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+        run: docker save "$APP_IMAGE" | gzip > image.tar.gz
+
+      - name: Upload tested image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dz-2-image
+          path: image.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: test-and-build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: dz-2-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dz-2-image
+      - name: Transfer tested image and deploy via SSH
+        env:
+          SERVER_HOST: ${{ secrets.SERVER_HOST }}
+          SERVER_USER: ${{ secrets.SERVER_USER }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+          SERVER_KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+          APP_SECRET_KEY: ${{ secrets.APP_SECRET_KEY }}
+        run: bash scripts/publish.sh

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+.venv/
+venv/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+data/
+.pytest_cache/
+.DS_Store
+*.tar
+*.tar.gz
